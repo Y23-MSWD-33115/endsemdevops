@@ -1,0 +1,30 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: arbeit-frontend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: arbeit-frontend
+  template:
+    metadata:
+      labels:
+        app: arbeit-frontend
+    spec:
+      containers:
+        - name: arbeit-frontend
+          image: roshan2006/arbeit-frontend:latest
+          ports:  
+            - containerPort: 80
+          envFrom:
+            - configMapRef:
+                name: frontend-config
+          volumeMounts:
+            - name: nginx-config
+              mountPath: /etc/nginx/nginx.conf
+              subPath: nginx.conf
+      volumes:
+        - name: nginx-config
+          configMap:
+            name: frontend-nginx-config

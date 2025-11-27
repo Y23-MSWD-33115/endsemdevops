@@ -1,0 +1,143 @@
+---
+- name: Deploy Arbeit Application to Minikube
+  hosts: localhost
+  connection: local
+  gather_facts: yes
+  vars:
+    project_root: "{{ playbook_dir }}/.."
+    backend_image: "arbeit-backend:latest"
+    frontend_image: "arbeit-frontend:latest"
+    minikube_docker_env: "{{ lookup('env', 'MINIKUBE_DOCKER_ENV') | default('', true) }}"
+    
+  tasks:
+    - name: Check if minikube is running
+      command: minikube status
+      register: minikube_status
+      changed_when: false
+      failed_when: false
+
+    - name: Fail if minikube is not running
+      fail:
+        msg: "Minikube is not running. Please start minikube with 'minikube start'"
+      when: "'Running' not in minikube_status.stdout"
+
+    - name: Get minikube docker environment
+      command: minikube docker-env
+      register: minikube_docker_env_output
+      changed_when: false
+
+    - name: Build backend Docker image
+      shell: "eval {{ minikube_docker_env_output.stdout | quote }} && cd {{ project_root }}/backend && docker build -t {{ backend_image }} ."
+      args:
+        executable: /bin/bash
+      register: backend_build
+      changed_when: true
+
+    - name: Display backend build result
+      debug:
+        msg: "Backend image built successfully"
+
+    - name: Build frontend Docker image
+      shell: "eval {{ minikube_docker_env_output.stdout | quote }} && cd {{ project_root }}/frontend && if [ ! -f .env ]; then echo 'NEXT_PUBLIC_BACKEND_URL=/api' > .env; fi && docker build -t {{ frontend_image }} ."
+      args:
+        executable: /bin/bash
+      register: frontend_build
+      changed_when: true
+
+    - name: Display frontend build result
+      debug:
+        msg: "Frontend image built successfully"
+
+    - name: Apply Kubernetes ConfigMap
+      command: kubectl apply -f {{ project_root }}/k8s/configmap.yaml
+      register: configmap_result
+
+    - name: Apply Kubernetes Secrets
+      command: kubectl apply -f {{ project_root }}/k8s/secrets.yaml
+      register: secrets_result
+      no_log: true
+
+    - name: Apply backend deployment
+      command: kubectl apply -f {{ project_root }}/k8s/backend-deployment.yaml
+      register: backend_deployment
+
+    - name: Apply frontend deployment
+      command: kubectl apply -f {{ project_root }}/k8s/frontend-deployment.yaml
+      register: frontend_deployment
+
+    - name: Wait for backend pods to be ready
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Pod
+        namespace: default
+        label_selectors:
+          - app=arbeit-backend
+      register: backend_pods
+      until: backend_pods.resources | selectattr('status.phase', 'equalto', 'Running') | list | length >= 2
+      retries: 30
+      delay: 10
+
+    - name: Wait for frontend pods to be ready
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Pod
+        namespace: default
+        label_selectors:
+          - app=arbeit-frontend
+      register: frontend_pods
+      until: frontend_pods.resources | selectattr('status.phase', 'equalto', 'Running') | list | length >= 2
+      retries: 30
+      delay: 10
+
+    - name: Get minikube IP
+      command: minikube ip
+      register: minikube_ip
+      changed_when: false
+
+    - name: Get backend service URL
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Service
+        name: arbeit-backend-service
+        namespace: default
+      register: backend_service
+
+    - name: Get frontend service URL
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Service
+        name: arbeit-frontend-service
+        namespace: default
+      register: frontend_service
+
+    - name: Display deployment information
+      debug:
+        msg:
+          - "=========================================="
+          - "Deployment completed successfully!"
+          - "=========================================="
+          - ""
+          - "Application URLs:"
+          - "  Frontend: http://{{ minikube_ip.stdout }}:30080"
+          - "  Backend API: http://{{ minikube_ip.stdout }}:30090/api"
+          - "  Backend Health: http://{{ minikube_ip.stdout }}:30090/api/health"
+          - ""
+          - "Useful Commands:"
+          - "  Check pod status:"
+          - "    kubectl get pods"
+          - "    kubectl get services"
+          - ""
+          - "  View logs:"
+          - "    kubectl logs -l app=arbeit-backend -f"
+          - "    kubectl logs -l app=arbeit-frontend -f"
+          - ""
+          - "  Check pod details:"
+          - "    kubectl describe pod -l app=arbeit-backend"
+          - "    kubectl describe pod -l app=arbeit-frontend"
+          - ""
+          - "  Port forward (alternative access):"
+          - "    kubectl port-forward svc/arbeit-frontend-service 8080:80"
+          - "    kubectl port-forward svc/arbeit-backend-service 9090:9090"
+          - ""
+          - "=========================================="
+

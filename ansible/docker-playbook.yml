@@ -1,0 +1,186 @@
+---
+- name: Deploy Arbeit Application with Docker
+  hosts: localhost
+  connection: local
+  gather_facts: yes
+  vars:
+    project_root: "{{ playbook_dir }}/.."
+    backend_image: "arbeit-backend:latest"
+    frontend_image: "arbeit-frontend:latest"
+    backend_container: "arbeit-backend"
+    frontend_container: "arbeit-frontend"
+    backend_port: 9090
+    frontend_port: 80
+    network_name: "arbeit-network"
+    
+  tasks:
+    - name: Check if Docker is installed
+      command: docker --version
+      register: docker_version
+      changed_when: false
+      failed_when: false
+
+    - name: Fail if Docker is not installed
+      fail:
+        msg: "Docker is not installed. Please install Docker first."
+      when: docker_version.rc != 0
+
+    - name: Display Docker version
+      debug:
+        msg: "Docker version: {{ docker_version.stdout }}"
+
+    - name: Create Docker network
+      community.docker.docker_network:
+        name: "{{ network_name }}"
+        driver: bridge
+      register: network_result
+
+    - name: Stop and remove existing backend container
+      community.docker.docker_container:
+        name: "{{ backend_container }}"
+        state: absent
+      ignore_errors: yes
+
+    - name: Stop and remove existing frontend container
+      community.docker.docker_container:
+        name: "{{ frontend_container }}"
+        state: absent
+      ignore_errors: yes
+
+    - name: Build backend Docker image
+      community.docker.docker_image:
+        name: "{{ backend_image }}"
+        source: build
+        build:
+          path: "{{ project_root }}/backend"
+          dockerfile: Dockerfile
+        force_source: yes
+      register: backend_build
+
+    - name: Display backend build result
+      debug:
+        msg: "Backend image built successfully"
+
+    - name: Create frontend .env file for build
+      copy:
+        content: "NEXT_PUBLIC_BACKEND_URL=/api\n"
+        dest: "{{ project_root }}/frontend/.env"
+        force: yes
+
+    - name: Build frontend Docker image
+      community.docker.docker_image:
+        name: "{{ frontend_image }}"
+        source: build
+        build:
+          path: "{{ project_root }}/frontend"
+          dockerfile: Dockerfile
+        force_source: yes
+      register: frontend_build
+
+    - name: Display frontend build result
+      debug:
+        msg: "Frontend image built successfully"
+
+    - name: Start backend container
+      community.docker.docker_container:
+        name: "{{ backend_container }}"
+        image: "{{ backend_image }}"
+        state: started
+        restart_policy: unless-stopped
+        ports:
+          - "{{ backend_port }}:{{ backend_port }}"
+        env:
+          DB_URL: "jdbc:mysql://database-2.ct62g6cmorvy.ap-south-1.rds.amazonaws.com:3306/arbeit"
+          DB_USERNAME: "admin"
+          DB_PASSWORD: "asdfghjk"
+          JAVA_OPTS: "-Xmx512m -Xms256m"
+          SERVER_PORT: "{{ backend_port | string }}"
+          SPRING_PROFILES_ACTIVE: "production"
+        networks:
+          - name: "{{ network_name }}"
+        healthcheck:
+          test: ["CMD-SHELL", "curl -f http://localhost:{{ backend_port }}/api/health || exit 1"]
+          interval: 30s
+          timeout: 10s
+          retries: 3
+          start_period: 60s
+
+    - name: Wait for backend to be healthy
+      uri:
+        url: "http://localhost:{{ backend_port }}/api/health"
+        method: GET
+        status_code: 200
+      register: backend_health
+      until: backend_health.status == 200
+      retries: 30
+      delay: 5
+      ignore_errors: yes
+
+    - name: Start frontend container
+      community.docker.docker_container:
+        name: "{{ frontend_container }}"
+        image: "{{ frontend_image }}"
+        state: started
+        restart_policy: unless-stopped
+        ports:
+          - "{{ frontend_port }}:{{ frontend_port }}"
+        networks:
+          - name: "{{ network_name }}"
+        # Frontend uses nginx proxy, so NEXT_PUBLIC_BACKEND_URL is set to /api at build time
+        healthcheck:
+          test: ["CMD-SHELL", "wget --quiet --tries=1 --spider http://localhost:{{ frontend_port }}/ || exit 1"]
+          interval: 30s
+          timeout: 10s
+          retries: 3
+          start_period: 30s
+
+    - name: Wait for frontend to be healthy
+      uri:
+        url: "http://localhost:{{ frontend_port }}/"
+        method: GET
+        status_code: [200, 301, 302]
+      register: frontend_health
+      until: frontend_health.status in [200, 301, 302]
+      retries: 20
+      delay: 3
+      ignore_errors: yes
+
+    - name: Get container status
+      command: docker ps --filter "name={{ item }}" --no-trunc
+      loop:
+        - "{{ backend_container }}"
+        - "{{ frontend_container }}"
+      register: container_status
+      changed_when: false
+
+    - name: Display deployment information
+      debug:
+        msg:
+          - "=========================================="
+          - "Deployment completed successfully!"
+          - "=========================================="
+          - ""
+          - "Application URLs:"
+          - "  Frontend: http://localhost:{{ frontend_port }}"
+          - "  Backend API: http://localhost:{{ backend_port }}/api"
+          - "  Backend Health: http://localhost:{{ backend_port }}/api/health"
+          - ""
+          - "Container Status:"
+          - "{{ container_status.results | map(attribute='stdout') | select('string') | list | join('\n') }}"
+          - ""
+          - "Useful Commands:"
+          - "  View logs:"
+          - "    docker logs {{ backend_container }} -f"
+          - "    docker logs {{ frontend_container }} -f"
+          - ""
+          - "  Stop containers:"
+          - "    docker stop {{ backend_container }} {{ frontend_container }}"
+          - ""
+          - "  Remove containers:"
+          - "    docker rm {{ backend_container }} {{ frontend_container }}"
+          - ""
+          - "  View running containers:"
+          - "    docker ps"
+          - ""
+          - "=========================================="
+
